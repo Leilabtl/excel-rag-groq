@@ -10,10 +10,11 @@ from dotenv import load_dotenv
 from langchain_groq import ChatGroq
 from langchain_community.vectorstores import FAISS
 from langchain_community.embeddings import HuggingFaceEmbeddings
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain.docstore.document import Document
-from langchain.chains import RetrievalQA
-from langchain.prompts import PromptTemplate
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_core.documents import Document
+from langchain_core.output_parsers import StrOutputParser
+from langchain_core.prompts import PromptTemplate
+from langchain_core.runnables import RunnablePassthrough
 
 load_dotenv()
 
@@ -31,10 +32,13 @@ app.add_middleware(
 # Global variables
 vector_store = None
 qa_chain = None
-df_global = None  # ✅ NEW: store full dataframe
+df_global = None  # full dataframe, used for row counts
 
 # Initialize Embeddings (Local)
 embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
+
+def join_documents(docs):
+    return "\n\n".join(doc.page_content for doc in docs)
 
 class QueryRequest(BaseModel):
     query: str
@@ -56,7 +60,7 @@ async def upload_excel(file: UploadFile = File(...)):
         df = pd.read_excel(temp_file)
         os.remove(temp_file)
 
-        df_global = df  # ✅ SAVE FULL DATAFRAME
+        df_global = df
         
         print("Total rows processed:", len(df))  # optional debug
         
@@ -99,11 +103,12 @@ Helpful Answer:"""
         )
         
         # QA Chain with increased retrieval
-        qa_chain = RetrievalQA.from_chain_type(
-            llm=llm,
-            chain_type="stuff",
-            retriever=vector_store.as_retriever(search_kwargs={"k": 20}),  # ✅ FIXED
-            chain_type_kwargs={"prompt": QA_PROMPT}
+        retriever = vector_store.as_retriever(search_kwargs={"k": 20})
+        qa_chain = (
+            {"context": retriever | join_documents, "question": RunnablePassthrough()}
+            | QA_PROMPT
+            | llm
+            | StrOutputParser()
         )
         
         return {"message": f"Successfully processed {len(documents)} rows from {file.filename}."}
@@ -120,13 +125,13 @@ async def query_excel(request: QueryRequest):
     
     query_lower = request.query.lower()
     
-    # ✅ HANDLE ROW COUNT PROPERLY (no RAG)
+    # Row counts come straight from the dataframe, not from the model
     if "how many rows" in query_lower or "number of rows" in query_lower:
         return {"answer": f"The file has {len(df_global)} rows."}
     
     try:
         response = qa_chain.invoke(request.query)
-        return {"answer": response["result"]}
+        return {"answer": response}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
